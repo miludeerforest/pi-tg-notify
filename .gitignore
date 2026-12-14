@@ -1,0 +1,10 @@
+*
+!/.gitignore
+!/index.ts
+!/telegram.ts
+!/cards.ts
+!/package.json
+!/README.md
+!/notify.env.example
+!/tests/
+!/tests/extension.test.ts
