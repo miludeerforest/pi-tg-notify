@@ -137,7 +137,7 @@ export function duration(ms: number) {
 }
 export type CardData = {
   host: string;
-  session: string;
+  effort?: string;
   model: string;
   start: number;
   now: number;
@@ -171,7 +171,7 @@ export function render(c: CardData) {
     if (!c.hide && !c.compact && n > visible.length) rows.push(`另有 ${n - visible.length} 项未展开`);
   }
   rows.push(
-    `\n${escapeHtml(c.model)} · <code>${escapeHtml(c.session)}</code>`,
+    `\n${escapeHtml(c.model)}${c.effort ? " · " + escapeHtml(c.effort) : ""}`,
     `${duration(c.now - c.start)} · ${clock.format(c.now)} 北京时间`,
   );
   return rows.join("\n");

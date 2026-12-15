@@ -17,7 +17,7 @@ function newRun() {
     tasks: new Checklist(),
     calls: new Map<string, any>(),
     lastActivity: Date.now(),
-    session: "",
+    effort: "",
     summary: "",
     step: "",
     answer: "",
@@ -52,32 +52,82 @@ function errorHint(msg: unknown) {
   if (/network|fetch failed|ECONN/i.test(text)) return "网络异常";
   return "请求未完成";
 }
-// Extract bounded prose only; never forward code, quotes or credential blocks.
-function resultSummary(text: string) {
-  if (
-    /PRIVATE KEY|(?:密码|口令|私钥|密钥|验证码|令牌|pass(?:word|wd)|secret|token|api[_ -]?key|authorization|cookie|credentials?)\s*(?:为|是|[:：=]|$)/im.test(
-      text,
-    )
-  )
-    return "";
-  const lines: string[] = [];
-  let fence = "";
-  for (const raw of text.split(/\r?\n/)) {
-    const line = raw.trim();
+function levelLabel(level: string) {
+  return level ? level[0].toUpperCase() + level.slice(1) : "";
+}
+// Filter sensitive material before either question detection or summarization.
+// A credential heading can cover multiple rows; fail closed until a blank line.
+function safeProse(text: string) {
+  const rows = text.split(/\r?\n/),
+    lines: string[] = [],
+    headings: string[] = [];
+  const sensitive =
+    /(?:密码|口令|私钥|密钥|验证码|令牌|pass(?:word|wd)|secret|token|api[_ -]?key|authorization|cookie|credential|bearer\s|private key)/i;
+  let pem = false,
+    fence = "",
+    block = false,
+    tableSecret = false;
+  for (let i = 0; i < rows.length; i++) {
+    const raw = rows[i],
+      line = raw.trim();
+    if (/-----BEGIN .*KEY/.test(line)) pem = true;
+    if (pem) {
+      if (/-----END .*KEY/.test(line)) pem = false;
+      continue;
+    }
     const marker = line.match(/^(`{3,}|~{3,})/)?.[1];
     if (marker) {
       if (!fence) fence = marker;
       else if (marker.startsWith(fence)) fence = "";
       continue;
     }
-    if (fence || !line || /^(?:>|\||#{1,6}\s|---|\$ |[{}\[]|<|\/)/.test(line) || /^(?: {4}|\t)/.test(raw))
+    if (fence) continue;
+    if (!line) {
+      block = false;
+      tableSecret = false;
       continue;
-    const value = brief(line.replace(/^[-*+]\s+/, ""), 120);
-    if (!value || /\[.*已隐藏\]/.test(value)) continue;
-    lines.push(value);
-    if (lines.length === 3) break;
+    }
+    const table = line.includes("|");
+    if (!table) tableSecret = false;
+    if (block || /^(?:>|---|\$ |[{}\[]|<|\/)/.test(line) || /^(?: {4}|\t)/.test(raw)) continue;
+    if (table && /^\s*\|?\s*:?-{2,}:?\s*\|/.test(rows[i + 1] ?? "")) {
+      tableSecret = sensitive.test(line);
+      continue;
+    }
+    if (tableSecret || /^\|?[\s:|-]+$/.test(line)) continue;
+    if (sensitive.test(line)) {
+      if (
+        !table &&
+        (/(?:[:：=]|密码|口令|私钥|密钥|令牌|token|secret|password|key)\s*$/i.test(
+          line.replace(/[*`]/g, ""),
+        ) ||
+          line.startsWith("#"))
+      )
+        block = true;
+      continue;
+    }
+    const heading = /^#{1,6}\s/.test(line);
+    const clean = line
+      .replace(/^#{1,6}\s+|^[-*+]\s+/, "")
+      .replace(/\*\*/g, "")
+      .replace(/^\||\|$/g, "")
+      .replace(/\s*\|\s*/g, " · ");
+    const value = brief(clean, 120);
+    if (
+      !value ||
+      /\[.*已隐藏\]/.test(value) ||
+      /^(?:结论|总结|结果|检查结果|执行结果|摘要)[:：]?$/.test(value)
+    )
+      continue;
+    (heading ? headings : lines).push(value);
   }
-  return lines.join("\n");
+  return lines.length ? lines : headings;
+}
+function checklistSummary(r: Run) {
+  const items = r.tasks.items,
+    done = items.filter((t) => t.status === "completed");
+  if (!items.length) return "本轮没有可展示的文字结论（回复为空、仅含代码或已脱敏）";
+  return `本轮清单已完成 ${done.length} 项，还剩 ${items.length - done.length} 项`;
 }
 // A new user message alone cannot unblock a /goal. Only acknowledge an
 // actual persisted goal transition (or an explicit successful tool result).
@@ -121,7 +171,7 @@ export function registerTelegramNotify(pi: ExtensionAPI, options: Options = {}) 
   function card(r: Run, heading: string, note = "", compact = false) {
     return render({
       host,
-      session: r.session,
+      effort: r.effort,
       model: r.model,
       start: r.start,
       now: Date.now(),
@@ -203,10 +253,10 @@ export function registerTelegramNotify(pi: ExtensionAPI, options: Options = {}) 
     } else {
       r = newRun();
       r.standalone = standalone;
-      r.session = key.replace(/[^a-z0-9]/gi, "").slice(-7) || "Pi";
       runs.set(key, r);
     }
     r.model = brief(ctx.model?.id, 28) || "Pi";
+    r.effort = levelLabel(pi.getThinkingLevel());
     if (!standalone) {
       heartbeat(r);
       board(r, "🟢 开始执行", "", "start");
@@ -261,6 +311,21 @@ export function registerTelegramNotify(pi: ExtensionAPI, options: Options = {}) 
       clearTimeout(r.settle);
       r.settle = undefined;
       r.stop = r.answer = r.failure = r.summary = "";
+    }
+  });
+  pi.on("thinking_level_select", (e, ctx) => {
+    const r = runs.get(id(ctx));
+    if (r?.running) {
+      r.effort = levelLabel(e.level);
+      schedule(r);
+    }
+  });
+  pi.on("model_select", (e, ctx) => {
+    const r = runs.get(id(ctx));
+    if (r?.running) {
+      r.model = brief(e.model.id, 28) || "Pi";
+      r.effort = levelLabel(pi.getThinkingLevel());
+      schedule(r);
     }
   });
   pi.on("ui_prompt_start", (event, ctx) => {
@@ -382,19 +447,29 @@ export function registerTelegramNotify(pi: ExtensionAPI, options: Options = {}) 
       }
     }
   });
+  function capture(r: Run, m: import("@earendil-works/pi-ai").AssistantMessage) {
+    r.stop = m.stopReason;
+    r.failure = errorHint(m.errorMessage);
+    r.summary = r.answer = "";
+    if (m.stopReason !== "stop") return;
+    const parts = m.content
+      .filter((x) => x.type === "text")
+      .filter((x) => !/"phase"\s*:\s*"commentary"/.test(x.textSignature ?? ""));
+    const lines = safeProse(parts.map((x) => x.text).join("\n"));
+    r.answer = followUp(lines.slice(-3).join("\n"));
+    if (!hide) r.summary = lines.slice(0, 3).join("\n");
+  }
+  pi.on("message_end", (e, ctx) => {
+    const r = runs.get(id(ctx));
+    if (!r?.running) return;
+    if (e.message.role === "assistant") capture(r, e.message);
+    else if (e.message.role === "user" || e.message.role === "toolResult") r.summary = r.answer = "";
+  });
   pi.on("agent_end", (e, ctx) => {
     const r = runs.get(id(ctx));
     if (!r?.running) return;
-    const m = e.messages.findLast((x) => x.role === "assistant");
-    if (!m || m.role !== "assistant") return;
-    r.stop = m.stopReason;
-    r.failure = errorHint(m.errorMessage);
-    const text = m.content
-      .filter((x) => x.type === "text")
-      .map((x) => x.text)
-      .join("\n");
-    r.answer = followUp(text);
-    r.summary = hide ? "" : resultSummary(text);
+    const last = e.messages.at(-1);
+    if (last?.role === "assistant") capture(r, last);
   });
   function settle(r: Run, aborted: boolean) {
     cancelTimers(r);
@@ -415,15 +490,13 @@ export function registerTelegramNotify(pi: ExtensionAPI, options: Options = {}) 
         r,
         "question",
         "🟠 可能需要你回复",
-        [hide ? "" : r.answer, "请回到 Pi 查看问题"].filter(Boolean).join("\n"),
+        [hide ? "" : r.answer, "请在 Pi 中回复"].filter(Boolean).join("\n"),
       );
     const incomplete = r.tasks.items.some((t) => t.status !== "completed");
     finish(
       r,
       r.goal ? "✅ 目标已达成" : incomplete ? "🟡 本轮结束 · 清单未完成" : "✅ 本轮结束",
-      hide
-        ? "隐私模式已开启，请回 Pi 查看结果"
-        : r.summary || r.goal || "没有可安全显示的文字摘要，请回 Pi 查看原回复",
+      hide ? "隐私模式已开启，请回 Pi 查看结果" : r.summary || r.goal || checklistSummary(r),
       "result",
     );
   }

@@ -11,6 +11,7 @@ function harness(t: any, extra = {}) {
     jobs: Delivery[] = [],
     branch: any[] = [];
   const pi: any = {
+    getThinkingLevel: () => "medium",
     on: (event: string, fn: Function) => {
       handlers[event] = fn;
     },
@@ -244,7 +245,6 @@ test("ignore ephemeral sessions, no content in private mode", (t) => {
 test("escape, timezone, length budget, no full bar before completion and scrubbing", () => {
   const text = render({
     heading: "进度",
-    session: "demo",
     host: "<&>",
     model: "demo",
     now: 0,
@@ -387,7 +387,7 @@ test("empty, private and sensitive responses do not leak through the board", (t)
     h.fire("agent_start");
     h.settle(s);
     assert.doesNotMatch(h.jobs.at(-1)!.text, /private body|单独提醒/i);
-    assert.match(h.jobs.at(-1)!.text, /Pi/);
+    assert.match(h.jobs.at(-1)!.text, /没有可展示的文字结论/);
   }
 });
 test("error details and pending question remain readable on original card", (t) => {
@@ -398,4 +398,61 @@ test("error details and pending question remain readable on original card", (t) 
   h.fire("agent_start");
   h.settle("请确认是否继续部署？");
   assert.match(h.jobs.at(-1)!.text, /继续部署/);
+});
+test("model shows actual thinking instead of session suffix on every card", (t) => {
+  const h = harness(t);
+  h.fire("agent_start");
+  h.fire("thinking_level_select", { level: "high" });
+  h.settle("操作完成");
+  assert.match(h.jobs[0].text, /model · Medium/);
+  assert.match(h.jobs.at(-1)!.text, /model · High/);
+  for (const j of h.jobs) assert.doesNotMatch(j.text, /xample1/);
+});
+test("safe summary survives credentials, status table and heading-only replies", (t) => {
+  const h = harness(t);
+  for (const s of [
+    "## 备份运行正常",
+    "密码：fake-value\n备份运行正常。",
+    "| 项目 | 状态 |\n|---|---|\n| 云端 | 备份运行正常 |\n| 密码 | fake-value |",
+    "备份运行正常。\n密钥：\nfake-value",
+    "备份运行正常。\n-----BEGIN PRIVATE KEY-----\nfake-value\n-----END PRIVATE KEY-----",
+  ]) {
+    h.fire("agent_start");
+    h.settle(s);
+    for (const j of h.jobs.slice(-2)) {
+      assert.match(j.text, /备份运行正常/);
+      assert.doesNotMatch(j.text, /fake-value|回 Pi|xample1/);
+    }
+  }
+});
+test("sensitive table columns are not displayed; empty result uses task facts", (t) => {
+  const h = harness(t);
+  h.fire("agent_start");
+  h.end("todo", {
+    action: "create",
+    params: { tasks: [{}, {}] },
+    tasks: [task(11, "completed"), task(12, "pending")],
+  });
+  h.settle("| 服务 | 密码 |\n|---|---|\n| web | fake-value |");
+  const text = h.jobs.at(-1)!.text;
+  assert.match(text, /task 11/);
+  assert.match(text, /还剩 1 项/);
+  assert.doesNotMatch(text, /fake-value|回 Pi/);
+});
+test("message_end fallback only for current final text, not tool commentary or stale replies", (t) => {
+  const h = harness(t);
+  h.fire("agent_start");
+  h.fire("message_end", {
+    message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "本轮结论" }] },
+  });
+  h.fire("agent_end", { messages: [] });
+  h.fire("agent_settled");
+  h.tick(700);
+  assert.match(h.jobs.at(-1)!.text, /本轮结论/);
+  h.fire("agent_start");
+  h.fire("message_end", {
+    message: { role: "assistant", stopReason: "toolUse", content: [{ type: "text", text: "中间步骤" }] },
+  });
+  h.settle("");
+  assert.doesNotMatch(h.jobs.at(-1)!.text, /中间步骤|本轮结论/);
 });
