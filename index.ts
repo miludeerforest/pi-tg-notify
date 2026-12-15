@@ -52,16 +52,32 @@ function errorHint(msg: unknown) {
   if (/network|fetch failed|ECONN/i.test(text)) return "网络异常";
   return "请求未完成";
 }
-function resultLine(text: string) {
-  const line = text.trim().split(/[。！!\n]/, 1)[0];
+// Extract bounded prose only; never forward code, quotes or credential blocks.
+function resultSummary(text: string) {
   if (
-    !line ||
-    !/^(?:[✅🎉\s*#]*)(?:已|完成|检查|验证|测试|结果|共|成功|发现|未|本次|全部|Done\b|Completed\b|Verified\b)/i.test(
-      line,
+    /PRIVATE KEY|(?:密码|口令|私钥|密钥|验证码|令牌|pass(?:word|wd)|secret|token|api[_ -]?key|authorization|cookie|credentials?)\s*(?:为|是|[:：=]|$)/im.test(
+      text,
     )
   )
     return "";
-  return brief(line, 82);
+  const lines: string[] = [];
+  let fence = "";
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    const marker = line.match(/^(`{3,}|~{3,})/)?.[1];
+    if (marker) {
+      if (!fence) fence = marker;
+      else if (marker.startsWith(fence)) fence = "";
+      continue;
+    }
+    if (fence || !line || /^(?:>|\||#{1,6}\s|---|\$ |[{}\[]|<|\/)/.test(line) || /^(?: {4}|\t)/.test(raw))
+      continue;
+    const value = brief(line.replace(/^[-*+]\s+/, ""), 120);
+    if (!value || /\[.*已隐藏\]/.test(value)) continue;
+    lines.push(value);
+    if (lines.length === 3) break;
+  }
+  return lines.join("\n");
 }
 // A new user message alone cannot unblock a /goal. Only acknowledge an
 // actual persisted goal transition (or an explicit successful tool result).
@@ -169,14 +185,7 @@ export function registerTelegramNotify(pi: ExtensionAPI, options: Options = {}) 
     const w = (r.wait = { kind, slot: {}, heading, note, since: Date.now() });
     if (kind !== "background")
       sink.put({ slot: w.slot, event: kind, alert: true, text: card(r, heading, note, true) });
-    if (!r.standalone)
-      board(
-        r,
-        heading,
-        kind === "background" ? note : "请查看单独的提醒，回到 Pi 操作",
-        kind + "_board",
-        true,
-      );
+    if (!r.standalone) board(r, heading, note, kind + "_board", true);
   }
   function begin(ctx: ExtensionContext, standalone = false) {
     const key = id(ctx);
@@ -214,7 +223,7 @@ export function registerTelegramNotify(pi: ExtensionAPI, options: Options = {}) 
     sink.put({
       slot: r.board,
       event: event + "_board",
-      text: loud ? card(r, heading, "结果见单独提醒") : text,
+      text,
       close: loud,
     });
   }
@@ -385,7 +394,7 @@ export function registerTelegramNotify(pi: ExtensionAPI, options: Options = {}) 
       .map((x) => x.text)
       .join("\n");
     r.answer = followUp(text);
-    r.summary = hide ? "" : resultLine(text);
+    r.summary = hide ? "" : resultSummary(text);
   });
   function settle(r: Run, aborted: boolean) {
     cancelTimers(r);
@@ -412,7 +421,9 @@ export function registerTelegramNotify(pi: ExtensionAPI, options: Options = {}) 
     finish(
       r,
       r.goal ? "✅ 目标已达成" : incomplete ? "🟡 本轮结束 · 清单未完成" : "✅ 本轮结束",
-      r.goal || r.summary || "结果请在 Pi 查看",
+      hide
+        ? "隐私模式已开启，请回 Pi 查看结果"
+        : r.summary || r.goal || "没有可安全显示的文字摘要，请回 Pi 查看原回复",
       "result",
     );
   }

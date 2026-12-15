@@ -362,3 +362,40 @@ test("overlapping edits: a just-closed alert is not sent late", async () => {
     ["start"],
   );
 });
+
+test("final board and alert each include the actual answer, even without a status prefix", (t) => {
+  const h = harness(t);
+  h.fire("agent_start");
+  h.settle("## 结论\n\n**自动备份仍在运行**，邮件投递尚未启用。\n- 云端保留 27 份。");
+  const board = h.jobs.find((j) => j.event === "result_board")!;
+  assert.equal(board.slot, h.jobs[0].slot);
+  for (const j of [board, h.alerts()[0]]) {
+    assert.match(j.text, /自动备份仍在运行/);
+    assert.match(j.text, /云端保留 27 份/);
+    assert.doesNotMatch(j.text, /单独提醒|hidden/);
+  }
+});
+test("empty, private and sensitive responses do not leak through the board", (t) => {
+  const h = harness(t);
+  for (const s of [
+    "",
+    "```\nprivate body\n```",
+    "密码：private body",
+    "> private body",
+    "-----BEGIN PRIVATE KEY-----\nprivate body\n-----END PRIVATE KEY-----",
+  ]) {
+    h.fire("agent_start");
+    h.settle(s);
+    assert.doesNotMatch(h.jobs.at(-1)!.text, /private body|单独提醒/i);
+    assert.match(h.jobs.at(-1)!.text, /Pi/);
+  }
+});
+test("error details and pending question remain readable on original card", (t) => {
+  const h = harness(t);
+  h.fire("agent_start");
+  h.settle("", "error");
+  assert.match(h.jobs.at(-1)!.text, /请求未完成/);
+  h.fire("agent_start");
+  h.settle("请确认是否继续部署？");
+  assert.match(h.jobs.at(-1)!.text, /继续部署/);
+});
