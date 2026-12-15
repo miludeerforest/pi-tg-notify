@@ -54,6 +54,10 @@ export function progressBar(completed: number, total: number, width = 10): strin
   return "▰".repeat(filled) + "▱".repeat(width - filled);
 }
 
+export function safePiCommand(value: string) {
+  return /^\/(?:reload|model|advisor|help)$/.test(value);
+}
+
 // Only short, bounded display fields enter a card. Never pass prompt history,
 // tool output, reasoning, raw errors or user answers to this renderer.
 export function brief(value: unknown, limit = 64): string {
@@ -61,7 +65,10 @@ export function brief(value: unknown, limit = 64): string {
   const clean = redactSecrets(
     value.slice(0, 2048).replace(/[\u001b\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, ""),
   )
-    .replace(/`[^`]+`/g, "[详情]")
+    .replace(/``[^\n]*?(?:``|$)/g, "[详情]")
+    .replace(/`([^`\n]*)`|`[^`\n]*$/g, (_match, code?: string) =>
+      code && safePiCommand(code) ? code : "[详情]",
+    )
     .replace(/\s+/g, " ")
     .replace(/\*\*/g, "")
     .trim();

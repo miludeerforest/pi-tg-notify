@@ -456,3 +456,55 @@ test("message_end fallback only for current final text, not tool commentary or s
   h.settle("");
   assert.doesNotMatch(h.jobs.at(-1)!.text, /中间步骤|本轮结论/);
 });
+
+function summaries(h: ReturnType<typeof harness>, input: string) {
+  h.fire("agent_start");
+  h.settle(input);
+  const [alert, board] = h.jobs.slice(-2);
+  assert.equal(alert.event, "result");
+  assert.equal(board.event, "result_board");
+  assert.equal(board.text, alert.text);
+  assert.ok(board.text.length < 4096);
+  return stripHtml(board.text).split("\n\n")[0].split("\n").slice(1).join("\n");
+}
+test("notification example: keep reload, skip empty lead-in, include list", (t) => {
+  const h = harness(t);
+  const out = summaries(
+    h,
+    "✅ Telegram 通知插件测试\n当前已完成 `/reload`，请观察本轮结束后的通知卡片。\n**预期显示：**\n- 模型名称：测试模型\n- 思考等级：当前实际等级\n- 正常显示运行耗时及北京时间",
+  );
+  assert.match(out, /已完成 \/reload/);
+  assert.match(out, /正常显示运行耗时/);
+  assert.doesNotMatch(out, /详情|预期显示|…/);
+});
+test("inline Pi command exceptions are exact and never expose arguments or code", (t) => {
+  const h = harness(t);
+  for (const c of ["/reload", "/advisor", "/model", "/help"]) {
+    assert.equal(brief("`" + c + "`"), c);
+    assert.equal(summaries(h, c), c);
+  }
+  for (const c of ["/reload extra", "/help/other", "echo hello", "/model:other", "/some/file"])
+    assert.equal(brief("`" + c + "`"), "[详情]");
+  assert.doesNotMatch(brief("`/reload private-data"), /private-data/);
+  assert.equal(brief("``/reload private-data``"), "[详情]");
+});
+test("six lines and 500 Unicode code points including newlines and truncation", (t) => {
+  const h = harness(t);
+  const six = "一\n二\n三\n四\n五\n六";
+  assert.equal(summaries(h, six), six);
+  const out = summaries(h, six + "\n结论：上传失败。");
+  assert.equal(out, "结论：上传失败。\n一\n二\n三\n四\n五…");
+  const exact = "测".repeat(249) + "\n" + "🍏".repeat(250);
+  assert.equal(summaries(h, exact), exact);
+  assert.equal(summaries(h, exact + "字"), [...exact].slice(0, 499).join("") + "…");
+  assert.equal(summaries(h, "&".repeat(520)), "&".repeat(499) + "…");
+  assert.equal(summaries(h, "字".repeat(499) + "\n第二行"), "字".repeat(499) + "…");
+});
+test("prefer conclusion headings and failure reasons without exposing credentials or code", (t) => {
+  const h = harness(t);
+  const out = summaries(
+    h,
+    "我先检查一下。\n## 结论：本地正常\n失败原因：服务超时\n密码：\nprivate-value\n\n```\n/reload\n```\n更新时间：11:20:30",
+  );
+  assert.equal(out, "结论：本地正常\n失败原因：服务超时\n我先检查一下。\n更新时间：11:20:30");
+});

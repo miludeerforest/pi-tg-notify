@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { hostname } from "node:os";
-import { brief, Checklist, duration, followUp, render } from "./cards.ts";
+import { brief, Checklist, duration, followUp, render, safePiCommand } from "./cards.ts";
 import { loadEnv, outbox, type Sink, type Slot } from "./telegram.ts";
 
 const heartBeat = 300000;
@@ -55,6 +55,18 @@ function errorHint(msg: unknown) {
 function levelLabel(level: string) {
   return level ? level[0].toUpperCase() + level.slice(1) : "";
 }
+// Preserve order within each group; question detection uses the original order.
+function isOutcome(line: string) {
+  return /^(?:[✅❌⚠️🎉🔴🟢\s]*)(?:(?:结论|结果|检查结果|执行结果|原因|失败原因|错误原因|总结|result|conclusion|root cause)\s*[:：]|已(?:完成|成功|修复|通过|恢复|验证|部署)|未(?:完成|通过|启用)|失败|成功|验证通过|测试通过|failed\b|completed\b)/i.test(
+    line,
+  );
+}
+function resultSummary(lines: string[]) {
+  const ranked = [...lines.filter(isOutcome), ...lines.filter((line) => !isOutcome(line))];
+  const chars = [...ranked.slice(0, 6).join("\n")];
+  if (ranked.length <= 6 && chars.length <= 500) return chars.join("");
+  return chars.slice(0, 499).join("").trimEnd().replace(/…+$/, "") + "…";
+}
 // Filter sensitive material before either question detection or summarization.
 // A credential heading can cover multiple rows; fail closed until a blank line.
 function safeProse(text: string) {
@@ -89,7 +101,13 @@ function safeProse(text: string) {
     }
     const table = line.includes("|");
     if (!table) tableSecret = false;
-    if (block || /^(?:>|---|\$ |[{}\[]|<|\/)/.test(line) || /^(?: {4}|\t)/.test(raw)) continue;
+    if (
+      block ||
+      (line.startsWith("/") && !safePiCommand(line)) ||
+      /^(?:>|---|\$ |[{}\[]|<)/.test(line) ||
+      /^(?: {4}|\t)/.test(raw)
+    )
+      continue;
     if (table && /^\s*\|?\s*:?-{2,}:?\s*\|/.test(rows[i + 1] ?? "")) {
       tableSecret = sensitive.test(line);
       continue;
@@ -112,14 +130,17 @@ function safeProse(text: string) {
       .replace(/\*\*/g, "")
       .replace(/^\||\|$/g, "")
       .replace(/\s*\|\s*/g, " · ");
-    const value = brief(clean, 120);
+    const value = brief(clean, 501);
     if (
       !value ||
       /\[.*已隐藏\]/.test(value) ||
-      /^(?:结论|总结|结果|检查结果|执行结果|摘要)[:：]?$/.test(value)
+      /^(?:结论|总结|结果|检查结果|执行结果|摘要|预期显示|显示效果|预期效果|具体如下|如下|详情|主要变化|改动如下|测试结果|验证结果|下一步|注意事项|原因|失败原因|说明)\s*[:：]?$/.test(
+        value,
+      ) ||
+      /^(?:\[详情\]\s*)+$/.test(value)
     )
       continue;
-    (heading ? headings : lines).push(value);
+    (heading && !isOutcome(value) ? headings : lines).push(value);
   }
   return lines.length ? lines : headings;
 }
@@ -457,7 +478,7 @@ export function registerTelegramNotify(pi: ExtensionAPI, options: Options = {}) 
       .filter((x) => !/"phase"\s*:\s*"commentary"/.test(x.textSignature ?? ""));
     const lines = safeProse(parts.map((x) => x.text).join("\n"));
     r.answer = followUp(lines.slice(-3).join("\n"));
-    if (!hide) r.summary = lines.slice(0, 3).join("\n");
+    if (!hide) r.summary = resultSummary(lines);
   }
   pi.on("message_end", (e, ctx) => {
     const r = runs.get(id(ctx));
